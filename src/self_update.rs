@@ -3,6 +3,7 @@
 //! The updater intentionally runs before a product CLI's normal parser. That keeps
 //! `self-update` consistent across clap, flags2env, and bespoke argument parsers.
 
+use crate::release_signature::{self, signed_checksum};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -49,6 +50,8 @@ pub struct SelfUpdateConfig {
     pub allow_no_verify: bool,
     /// Whether to use the token of a signed-in GitHub CLI. Only private repositories need it.
     pub use_github_cli_token: bool,
+    /// The minisign public keys that may sign a release. `None` leaves signatures unchecked.
+    pub signing_keys: Option<&'static [&'static str]>,
 }
 
 impl SelfUpdateConfig {
@@ -68,6 +71,7 @@ impl SelfUpdateConfig {
             verification_policy: VerificationPolicy::RequireSha256,
             allow_no_verify: false,
             use_github_cli_token: false,
+            signing_keys: None,
         };
     }
 
@@ -91,6 +95,21 @@ impl SelfUpdateConfig {
     pub const fn with_github_cli_token(mut self, enabled: bool) -> Self {
         self.use_github_cli_token = enabled;
         self
+    }
+
+    /// Accept only releases that were signed with one of these keys, given as the second line of
+    /// a `minisign.pub` file. The release needs a `SHA256SUMS` file and its signature
+    /// `SHA256SUMS.minisig`, with `OWNER/REPO TAG` as the trusted comment. This also turns off
+    /// `--no-verify`.
+    #[must_use]
+    pub const fn with_signing_keys(mut self, keys: &'static [&'static str]) -> Self {
+        self.signing_keys = Some(keys);
+        self
+    }
+
+    /// Signed releases are always checked.
+    fn may_skip_verification(&self) -> bool {
+        return self.allow_no_verify && self.signing_keys.is_none();
     }
 
     fn repository(&self) -> String {
@@ -318,7 +337,7 @@ fn execute(config: SelfUpdateConfig, args: &CliArgs) -> Result<SelfUpdateOutcome
         return Ok(SelfUpdateOutcome::DryRun { current, target });
     }
 
-    if args.no_verify && !config.allow_no_verify {
+    if args.no_verify && !config.may_skip_verification() {
         return Err(SelfUpdateError::new(
             "--no-verify is disabled by this product's self-update policy",
         ));
@@ -332,7 +351,9 @@ fn execute(config: SelfUpdateConfig, args: &CliArgs) -> Result<SelfUpdateOutcome
     let downloaded = temp.path().join(asset_name);
     download_asset(&config, &asset.url, &downloaded)?;
 
-    if !args.no_verify {
+    if let Some(keys) = config.signing_keys {
+        verify_signed_checksum(&config, keys, &release, &asset, &downloaded)?;
+    } else if !args.no_verify {
         let required = args.verify_required
             || matches!(
                 config.verification_policy,
@@ -719,21 +740,7 @@ fn verify_checksum(
         return Ok(());
     };
 
-    let response = github_get(config, &checksum_asset.url, "application/octet-stream")
-        .call()
-        .map_err(|error| SelfUpdateError::new(format!("download checksum: {error}")))?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_CHECKSUM_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| SelfUpdateError::new(format!("read checksum: {error}")))?;
-    if bytes.len() as u64 > MAX_CHECKSUM_BYTES {
-        return Err(SelfUpdateError::new(
-            "checksum response exceeds 256 KiB limit",
-        ));
-    }
-    let text = String::from_utf8(bytes)
+    let text = String::from_utf8(download_small(config, checksum_asset)?)
         .map_err(|_| SelfUpdateError::new("checksum response is not valid UTF-8"))?;
 
     let expected = parse_expected_checksum(&text, &selected.name).ok_or_else(|| {
@@ -742,15 +749,77 @@ fn verify_checksum(
             checksum_asset.name, selected.name
         ));
     })?;
-    let actual = sha256_file(downloaded)?;
+    return match_checksum(&selected.name, &expected, downloaded);
+}
 
-    if expected != actual {
+fn verify_signed_checksum(
+    config: &SelfUpdateConfig,
+    keys: &[&str],
+    release: &Release,
+    selected: &ReleaseAsset,
+    downloaded: &Path,
+) -> Result<(), SelfUpdateError> {
+    let file = |name: &str| {
+        return find_named_asset(release, name).and_then(|asset| download_small(config, asset));
+    };
+    let expected = signed_checksum(
+        keys,
+        &config.repository(),
+        &release.tag_name,
+        &file(release_signature::CHECKSUMS)?,
+        &file(release_signature::SIGNATURE)?,
+        &selected.name,
+    )
+    .map_err(SelfUpdateError::new)?;
+    return match_checksum(&selected.name, &expected, downloaded);
+}
+
+fn find_named_asset<'a>(
+    release: &'a Release,
+    name: &str,
+) -> Result<&'a ReleaseAsset, SelfUpdateError> {
+    return release
+        .assets
+        .iter()
+        .find(|asset| asset.name == name)
+        .ok_or_else(|| {
+            SelfUpdateError::new(format!(
+                "release {} has no {name}, so its signature can't be checked",
+                release.tag_name
+            ))
+        });
+}
+
+/// Download a checksum or signature file.
+fn download_small(
+    config: &SelfUpdateConfig,
+    asset: &ReleaseAsset,
+) -> Result<Vec<u8>, SelfUpdateError> {
+    let name = &asset.name;
+    let response = github_get(config, &asset.url, "application/octet-stream")
+        .call()
+        .map_err(|error| SelfUpdateError::new(format!("download {name}: {error}")))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_CHECKSUM_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| SelfUpdateError::new(format!("read {name}: {error}")))?;
+    if bytes.len() as u64 > MAX_CHECKSUM_BYTES {
         return Err(SelfUpdateError::new(format!(
-            "SHA-256 mismatch for {}: expected {expected}, got {actual}",
-            selected.name
+            "{name} exceeds the 256 KiB limit"
         )));
     }
+    return Ok(bytes);
+}
 
+fn match_checksum(name: &str, expected: &str, downloaded: &Path) -> Result<(), SelfUpdateError> {
+    let actual = sha256_file(downloaded)?;
+    if expected != actual {
+        return Err(SelfUpdateError::new(format!(
+            "SHA-256 mismatch for {name}: expected {expected}, got {actual}"
+        )));
+    }
     return Ok(());
 }
 
@@ -1274,9 +1343,9 @@ fn print_help(config: &SelfUpdateConfig) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Release, ReleaseAsset, SelfUpdateConfig, VerificationPolicy, github_get, is_older,
-        normalize_version, parse_cli_args, parse_expected_checksum, safe_asset_name, score_asset,
-        select_asset, version_output_matches, wants_latest,
+        Release, ReleaseAsset, SelfUpdateConfig, VerificationPolicy, find_named_asset, github_get,
+        is_older, normalize_version, parse_cli_args, parse_expected_checksum, safe_asset_name,
+        score_asset, select_asset, version_output_matches, wants_latest,
     };
 
     #[test]
@@ -1287,6 +1356,7 @@ mod tests {
             VerificationPolicy::RequireSha256
         );
         assert!(!config.allow_no_verify);
+        assert!(config.signing_keys.is_none());
 
         let compatibility = config
             .clone()
@@ -1297,6 +1367,32 @@ mod tests {
             VerificationPolicy::PreferSha256
         );
         assert!(compatibility.allow_no_verify);
+    }
+
+    #[test]
+    fn signing_keys_turn_off_no_verify() {
+        let config =
+            SelfUpdateConfig::new("owner", "repo", "tool", "1.0.0").allow_unverified_updates(true);
+        assert!(config.may_skip_verification());
+        assert!(!config.with_signing_keys(&["key"]).may_skip_verification());
+    }
+
+    #[test]
+    fn a_release_without_a_signature_is_refused() {
+        let release = Release {
+            tag_name: "v1.2.3".to_owned(),
+            assets: vec![ReleaseAsset {
+                name: "SHA256SUMS".to_owned(),
+                url: String::new(),
+            }],
+        };
+        assert!(find_named_asset(&release, "SHA256SUMS").is_ok());
+        let error = find_named_asset(&release, "SHA256SUMS.minisig").expect_err("no signature");
+        assert!(
+            error
+                .to_string()
+                .contains("v1.2.3 has no SHA256SUMS.minisig")
+        );
     }
 
     #[test]
