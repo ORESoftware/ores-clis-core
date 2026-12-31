@@ -14,6 +14,7 @@ pub use runtime::*;
 mod args;
 mod lifecycle;
 mod protocol;
+mod release_signature;
 mod reserved;
 #[path = "runtime_config_registry.rs"]
 mod root_config_registry;
