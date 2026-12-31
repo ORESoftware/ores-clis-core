@@ -47,6 +47,8 @@ pub struct SelfUpdateConfig {
     pub verification_policy: VerificationPolicy,
     /// Whether this product explicitly permits the dangerous `--no-verify` override.
     pub allow_no_verify: bool,
+    /// Whether to use the token of a signed-in GitHub CLI. Only private repositories need it.
+    pub use_github_cli_token: bool,
 }
 
 impl SelfUpdateConfig {
@@ -65,6 +67,7 @@ impl SelfUpdateConfig {
             current_version,
             verification_policy: VerificationPolicy::RequireSha256,
             allow_no_verify: false,
+            use_github_cli_token: false,
         };
     }
 
@@ -82,6 +85,14 @@ impl SelfUpdateConfig {
         self
     }
 
+    /// Use the token of a signed-in GitHub CLI when no token is in the environment. For products
+    /// whose releases are in a private repository.
+    #[must_use]
+    pub const fn with_github_cli_token(mut self, enabled: bool) -> Self {
+        self.use_github_cli_token = enabled;
+        self
+    }
+
     fn repository(&self) -> String {
         return format!("{}/{}", self.repo_owner, self.repo_name);
     }
@@ -92,6 +103,8 @@ impl SelfUpdateConfig {
 pub enum SelfUpdateOutcome {
     /// The installed binary already matches the requested version.
     AlreadyCurrent { version: String },
+    /// The latest release is older than the installed binary, so nothing was changed.
+    NewerThanLatest { current: String, latest: String },
     /// `--check` completed without modifying the executable.
     CheckOnly { current: String, target: String },
     /// `--dry-run` completed without modifying the executable.
@@ -185,7 +198,7 @@ pub fn run_self_update_cli(config: SelfUpdateConfig) -> ! {
     };
 
     if args.help {
-        print_help(config.binary_name);
+        print_help(&config);
         std::process::exit(0);
     }
 
@@ -277,6 +290,14 @@ fn execute(config: SelfUpdateConfig, args: &CliArgs) -> Result<SelfUpdateOutcome
         return Ok(SelfUpdateOutcome::AlreadyCurrent { version: target });
     }
 
+    // Going back to an older version is a choice, so it has to be named.
+    if wants_latest(args.version.as_deref()) && is_older(&target, &current)? {
+        return Ok(SelfUpdateOutcome::NewerThanLatest {
+            current,
+            latest: target,
+        });
+    }
+
     if args.check {
         return Ok(SelfUpdateOutcome::CheckOnly { current, target });
     }
@@ -309,7 +330,7 @@ fn execute(config: SelfUpdateConfig, args: &CliArgs) -> Result<SelfUpdateOutcome
         .map_err(|error| SelfUpdateError::new(format!("create update tempdir: {error}")))?;
     let asset_name = safe_asset_name(&asset.name)?;
     let downloaded = temp.path().join(asset_name);
-    download_asset(&asset.url, &downloaded)?;
+    download_asset(&config, &asset.url, &downloaded)?;
 
     if !args.no_verify {
         let required = args.verify_required
@@ -317,13 +338,16 @@ fn execute(config: SelfUpdateConfig, args: &CliArgs) -> Result<SelfUpdateOutcome
                 config.verification_policy,
                 VerificationPolicy::RequireSha256
             );
-        verify_checksum(&release, &asset, &downloaded, required)?;
+        verify_checksum(&config, &release, &asset, &downloaded, required)?;
     }
 
     let candidate = prepare_candidate(&config, &downloaded, temp.path())?;
     validate_candidate(&candidate, &target)?;
 
+    // Read once, with links resolved: after the replacement, Linux reports the path of the
+    // running program as deleted.
     let current_exe = env::current_exe()
+        .and_then(fs::canonicalize)
         .map_err(|error| SelfUpdateError::new(format!("locate current executable: {error}")))?;
     let backup = temp
         .path()
@@ -331,25 +355,73 @@ fn execute(config: SelfUpdateConfig, args: &CliArgs) -> Result<SelfUpdateOutcome
     fs::copy(&current_exe, &backup)
         .map_err(|error| SelfUpdateError::new(format!("backup current executable: {error}")))?;
 
-    self_replace::self_replace(&candidate)
-        .map_err(|error| SelfUpdateError::new(format!("replace executable: {error}")))?;
-
-    if let Err(validation_error) = validate_candidate(&current_exe, &target) {
-        let rollback_result = self_replace::self_replace(&backup);
-        return match rollback_result {
-            Ok(()) => Err(SelfUpdateError::new(format!(
-                "new executable failed validation and was rolled back: {validation_error}"
-            ))),
-            Err(rollback_error) => Err(SelfUpdateError::new(format!(
-                "new executable failed validation ({validation_error}); rollback also failed: {rollback_error}"
-            ))),
-        };
-    }
+    install_candidate(&current_exe, &candidate, &backup, &target)?;
 
     return Ok(SelfUpdateOutcome::Updated {
         previous: current,
         current: target,
     });
+}
+
+/// Replace the program at `exe`, and put `backup` back if the new one does not work there.
+fn install_candidate(
+    exe: &Path,
+    candidate: &Path,
+    backup: &Path,
+    target: &str,
+) -> Result<(), SelfUpdateError> {
+    replace_executable(exe, candidate)
+        .map_err(|error| SelfUpdateError::new(format!("replace executable: {error}")))?;
+
+    let Err(validation_error) = validate_candidate(exe, target) else {
+        return Ok(());
+    };
+    return Err(match replace_executable(exe, backup) {
+        Ok(()) => SelfUpdateError::new(format!(
+            "new executable failed validation and was rolled back: {validation_error}"
+        )),
+        Err(rollback_error) => SelfUpdateError::new(format!(
+            "new executable failed validation ({validation_error}); rollback also failed: {rollback_error}"
+        )),
+    });
+}
+
+/// Replace the program at `exe`, which must have its links resolved.
+#[cfg(unix)]
+fn replace_executable(exe: &Path, source: &Path) -> io::Result<()> {
+    let permissions = fs::metadata(exe)?.permissions();
+    let folder = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent folder"))?;
+    // In the same folder, so that the replacement is one rename.
+    let new = tempfile::Builder::new()
+        .prefix(".self-update-")
+        .tempfile_in(folder)?;
+    fs::copy(source, new.path())?;
+    fs::set_permissions(new.path(), permissions)?;
+    new.as_file().sync_all()?;
+    // Closed first: Linux does not start a program that is open for writing.
+    new.into_temp_path().persist(exe)?;
+    return Ok(());
+}
+
+/// Windows cannot replace a running program directly.
+#[cfg(not(unix))]
+fn replace_executable(_exe: &Path, source: &Path) -> io::Result<()> {
+    return self_replace::self_replace(source);
+}
+
+fn wants_latest(requested: Option<&str>) -> bool {
+    return matches!(requested, None | Some("latest"));
+}
+
+fn is_older(version: &str, than: &str) -> Result<bool, SelfUpdateError> {
+    let parse = |value: &str| {
+        return semver::Version::parse(value).map_err(|error| {
+            SelfUpdateError::new(format!("{value} is not a semantic version: {error}"))
+        });
+    };
+    return Ok(parse(version)? < parse(than)?);
 }
 
 #[derive(Debug)]
@@ -363,9 +435,9 @@ fn resolve_release(
     requested: Option<&str>,
 ) -> Result<Release, SelfUpdateError> {
     let repository = config.repository();
-    if requested.is_none() || requested == Some("latest") {
+    if wants_latest(requested) {
         let url = format!("{GITHUB_API}/repos/{repository}/releases/latest");
-        return get_release(&url).map_err(|error| match error {
+        return get_release(config, &url).map_err(|error| match error {
             ReleaseLookupError::NotFound => {
                 SelfUpdateError::new(format!("latest release does not exist for {repository}"))
             }
@@ -377,7 +449,7 @@ fn resolve_release(
     let normalized = normalize_version(version);
     let normalized_tag = format!("v{normalized}");
     let with_v = format!("{GITHUB_API}/repos/{repository}/releases/tags/{normalized_tag}");
-    match get_release(&with_v) {
+    match get_release(config, &with_v) {
         Ok(release) => return Ok(release),
         Err(ReleaseLookupError::NotFound) => {}
         Err(ReleaseLookupError::Other(error)) => return Err(error),
@@ -385,7 +457,7 @@ fn resolve_release(
 
     let raw_tag = version.to_owned();
     let raw = format!("{GITHUB_API}/repos/{repository}/releases/tags/{raw_tag}");
-    return match get_release(&raw) {
+    return match get_release(config, &raw) {
         Ok(release) => Ok(release),
         Err(ReleaseLookupError::NotFound) => Err(SelfUpdateError::new(format!(
             "release {normalized} does not exist for {repository} (tried {normalized_tag} and {raw_tag})"
@@ -394,8 +466,8 @@ fn resolve_release(
     };
 }
 
-fn get_release(url: &str) -> Result<Release, ReleaseLookupError> {
-    let response = match github_get(url, "application/vnd.github+json").call() {
+fn get_release(config: &SelfUpdateConfig, url: &str) -> Result<Release, ReleaseLookupError> {
+    let response = match github_get(config, url, "application/vnd.github+json").call() {
         Ok(response) => response,
         Err(ureq::Error::Status(404, _)) => return Err(ReleaseLookupError::NotFound),
         Err(error) => {
@@ -426,20 +498,23 @@ fn get_release(url: &str) -> Result<Release, ReleaseLookupError> {
     });
 }
 
-fn github_get(url: &str, accept: &str) -> ureq::Request {
-    let mut request = ureq::get(url)
+fn github_get(config: &SelfUpdateConfig, url: &str, accept: &str) -> ureq::Request {
+    // This also refuses a redirect that leaves https.
+    let agent = ureq::AgentBuilder::new().https_only(true).build();
+    let mut request = agent
+        .get(url)
         .set("User-Agent", "ores-clis-core-self-update")
         .set("Accept", accept)
         .set("X-GitHub-Api-Version", "2022-11-28");
 
-    if let Some(token) = github_token() {
+    if let Some(token) = github_token(config) {
         request = request.set("Authorization", &format!("Bearer {token}"));
     }
 
     return request;
 }
 
-fn github_token() -> Option<String> {
+fn github_token(config: &SelfUpdateConfig) -> Option<String> {
     if let Some(token) = env::var("GITHUB_TOKEN")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -452,6 +527,9 @@ fn github_token() -> Option<String> {
         return Some(token);
     }
 
+    if !config.use_github_cli_token {
+        return None;
+    }
     return github_cli_token();
 }
 
@@ -555,7 +633,16 @@ fn score_asset(config: &SelfUpdateConfig, asset: &ReleaseAsset) -> Option<u16> {
         10
     };
 
-    return Some(50 + os_score + arch_score + packaging_score);
+    // A release may hold both a glibc and a musl build. Take the kind that is running.
+    let linux_c_library = if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "gnu"
+    };
+    let c_library_score =
+        u16::from(env::consts::OS == "linux" && normalized_name.contains(linux_c_library));
+
+    return Some(50 + os_score + arch_score + packaging_score * 2 + c_library_score);
 }
 
 fn safe_asset_name(name: &str) -> Result<&str, SelfUpdateError> {
@@ -584,8 +671,12 @@ fn executable_name(binary_name: &str) -> String {
     return binary_name.to_owned();
 }
 
-fn download_asset(url: &str, destination: &Path) -> Result<(), SelfUpdateError> {
-    let response = github_get(url, "application/octet-stream")
+fn download_asset(
+    config: &SelfUpdateConfig,
+    url: &str,
+    destination: &Path,
+) -> Result<(), SelfUpdateError> {
+    let response = github_get(config, url, "application/octet-stream")
         .call()
         .map_err(|error| SelfUpdateError::new(format!("download release asset: {error}")))?;
     if let Some(length) = response.header("Content-Length") {
@@ -611,6 +702,7 @@ fn download_asset(url: &str, destination: &Path) -> Result<(), SelfUpdateError> 
 }
 
 fn verify_checksum(
+    config: &SelfUpdateConfig,
     release: &Release,
     selected: &ReleaseAsset,
     downloaded: &Path,
@@ -627,7 +719,7 @@ fn verify_checksum(
         return Ok(());
     };
 
-    let response = github_get(&checksum_asset.url, "application/octet-stream")
+    let response = github_get(config, &checksum_asset.url, "application/octet-stream")
         .call()
         .map_err(|error| SelfUpdateError::new(format!("download checksum: {error}")))?;
     let mut bytes = Vec::new();
@@ -1093,6 +1185,13 @@ fn emit_outcome(outcome: &SelfUpdateOutcome, json: bool) {
                 "status": "already-current",
                 "version": version,
             }),
+            SelfUpdateOutcome::NewerThanLatest { current, latest } => serde_json::json!({
+                "ok": true,
+                "status": "newer-than-latest",
+                "current": current,
+                "target": latest,
+                "update_available": false,
+            }),
             SelfUpdateOutcome::CheckOnly { current, target } => serde_json::json!({
                 "ok": true,
                 "status": "check-only",
@@ -1121,6 +1220,12 @@ fn emit_outcome(outcome: &SelfUpdateOutcome, json: bool) {
         SelfUpdateOutcome::AlreadyCurrent { version } => {
             println!("Already on {version}.");
         }
+        SelfUpdateOutcome::NewerThanLatest { current, latest } => {
+            println!(
+                "Already on {current}, which is newer than the latest release {latest}. \
+                 Name that version to install it."
+            );
+        }
         SelfUpdateOutcome::CheckOnly { current, target } => {
             if current == target {
                 println!("Already on {current}.");
@@ -1137,7 +1242,8 @@ fn emit_outcome(outcome: &SelfUpdateOutcome, json: bool) {
     }
 }
 
-fn print_help(binary_name: &str) {
+fn print_help(config: &SelfUpdateConfig) {
+    let binary_name = config.binary_name;
     println!("Usage: {binary_name} self-update [VERSION] [OPTIONS]");
     println!();
     println!("Update this CLI from its GitHub Releases assets.");
@@ -1160,15 +1266,17 @@ fn print_help(binary_name: &str) {
     println!();
     println!("Environment:");
     println!("  GITHUB_TOKEN / GH_TOKEN   Token used for private GitHub release access");
-    println!("  gh auth token              Used automatically when env tokens are unset");
+    if config.use_github_cli_token {
+        println!("  gh auth token              Used automatically when env tokens are unset");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Release, ReleaseAsset, SelfUpdateConfig, VerificationPolicy, normalize_version,
-        parse_cli_args, parse_expected_checksum, safe_asset_name, score_asset, select_asset,
-        version_output_matches,
+        Release, ReleaseAsset, SelfUpdateConfig, VerificationPolicy, github_get, is_older,
+        normalize_version, parse_cli_args, parse_expected_checksum, safe_asset_name, score_asset,
+        select_asset, version_output_matches, wants_latest,
     };
 
     #[test]
@@ -1295,5 +1403,115 @@ mod tests {
             url: "https://example.invalid/asset".to_owned(),
         };
         assert!(score_asset(&config, &asset).is_some());
+    }
+
+    #[test]
+    fn only_a_named_version_may_be_older() {
+        assert!(wants_latest(None));
+        assert!(wants_latest(Some("latest")));
+        assert!(!wants_latest(Some("0.2.0")));
+        assert!(is_older("0.2.0", "0.4.0").unwrap());
+        assert!(is_older("0.9.0", "0.10.0").unwrap());
+        assert!(is_older("1.0.0-rc.1", "1.0.0").unwrap());
+        assert!(!is_older("0.4.1", "0.4.0").unwrap());
+        assert!(is_older("nightly", "0.4.0").is_err());
+    }
+
+    #[test]
+    fn requests_never_leave_https() {
+        let config = SelfUpdateConfig::new("owner", "repo", "tool", "1.0.0");
+        let error = github_get(&config, "http://127.0.0.1:9/asset", "*/*")
+            .call()
+            .unwrap_err();
+        assert_eq!(error.kind(), ureq::ErrorKind::InsecureRequestHttpsOnly);
+    }
+
+    #[test]
+    fn the_github_cli_token_is_opt_in() {
+        let config = SelfUpdateConfig::new("owner", "repo", "tool", "1.0.0");
+        assert!(!config.use_github_cli_token);
+        assert!(config.with_github_cli_token(true).use_github_cli_token);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_release_with_both_linux_c_libraries_is_not_ambiguous() {
+        let config = SelfUpdateConfig::new("owner", "repo", "tool", "1.0.0");
+        let arch = std::env::consts::ARCH;
+        let assets = ["gnu", "musl"].map(|library| ReleaseAsset {
+            name: format!("tool-{arch}-unknown-linux-{library}.tar.gz"),
+            url: format!("https://example.invalid/{library}"),
+        });
+        let release = Release {
+            tag_name: "v1.1.0".to_owned(),
+            assets: assets.to_vec(),
+        };
+        let wanted = if cfg!(target_env = "musl") {
+            "musl"
+        } else {
+            "gnu"
+        };
+        let selected = select_asset(&config, &release).unwrap();
+        assert!(selected.name.contains(wanted), "{}", selected.name);
+    }
+
+    /// Runs as a copy of this test program, which replaces itself with a program that does not
+    /// work and must be put back.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_program_is_put_back_when_the_new_one_does_not_work() {
+        use super::install_candidate;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const FOLDER: &str = "ORES_TEST_REPLACE_FOLDER";
+        const NAME: &str =
+            "self_update::tests::a_running_program_is_put_back_when_the_new_one_does_not_work";
+
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            let folder = std::path::PathBuf::from(folder);
+            let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+            let error = install_candidate(
+                &exe,
+                &folder.join("candidate"),
+                &folder.join("backup"),
+                "2.0.0",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("was rolled back"), "{error}");
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("bin").join("program");
+        std::fs::create_dir(program.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        std::fs::copy(&program, root.path().join("backup")).unwrap();
+        let candidate = root.path().join("candidate");
+        std::fs::write(&candidate, "#!/bin/sh\necho tool 1.0.0\n").unwrap();
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Started through a relative link, as package managers set them up.
+        let link = root.path().join("link");
+        symlink("bin/program", &link).unwrap();
+
+        let output = std::process::Command::new(&link)
+            .args(["--exact", NAME])
+            .env(FOLDER, root.path())
+            .current_dir("/")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(
+            std::fs::read(&program).unwrap(),
+            std::fs::read(root.path().join("backup")).unwrap()
+        );
+        let left: Vec<_> = std::fs::read_dir(program.parent().unwrap())
+            .unwrap()
+            .collect();
+        assert_eq!(left.len(), 1);
     }
 }
