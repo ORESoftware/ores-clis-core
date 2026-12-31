@@ -1,0 +1,2 @@
+# The signature covers the exact bytes.
+tests/fixtures/release-signature/* -text
