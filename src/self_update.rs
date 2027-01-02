@@ -1023,15 +1023,22 @@ fn extract_zip_binary(
         let entry = archive
             .by_index(index)
             .map_err(|error| SelfUpdateError::new(format!("read zip entry: {error}")))?;
-        let path = Path::new(entry.name());
+        let entry_name = entry
+            .name()
+            .map_err(|error| SelfUpdateError::new(format!("read zip entry name: {error}")))?
+            .into_owned();
+        let path = Path::new(&entry_name);
         validate_archive_path(path)?;
         if entry.is_dir() {
             continue;
         }
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
-        {
+        // `unix_mode` leaves out the stored mode of an entry marked as made on MS-DOS, which
+        // would hide a link, so read the stored mode first.
+        let mode = match entry.external_attributes() >> 16 {
+            0 => entry.unix_mode(),
+            stored => Some(stored),
+        };
+        if mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
             return Err(SelfUpdateError::new("zip archive contains a symlink"));
         }
         let size = entry.size();
@@ -1549,6 +1556,73 @@ mod tests {
         };
         let selected = select_asset(&config, &release).unwrap();
         assert!(selected.name.contains(wanted), "{}", selected.name);
+    }
+
+    /// Systems a ZIP entry can say it was made on.
+    const MS_DOS: u8 = 0;
+    const UNIX: u8 = 3;
+    const NTFS: u8 = 10;
+
+    /// Extract `tool` from a ZIP with one entry, which is a link or a program, and give what was
+    /// extracted.
+    fn extract_from_zip(name: &str, is_link: bool, made_on: u8) -> Result<Vec<u8>, String> {
+        use super::{executable_name, extract_zip_binary};
+        use std::io::{Cursor, Write as _};
+        const CENTRAL_HEADER: &[u8] = b"PK\x01\x02";
+        const MADE_ON: usize = 5;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        if is_link {
+            writer.add_symlink(name, "elsewhere", options).unwrap();
+        } else {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"program").unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        // Change only the system the entry names, and keep its stored mode.
+        let header = bytes
+            .windows(CENTRAL_HEADER.len())
+            .position(|window| window == CENTRAL_HEADER)
+            .unwrap();
+        bytes[header + MADE_ON] = made_on;
+
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("tool.zip");
+        std::fs::write(&archive, bytes).unwrap();
+        let output = root.path().join("output");
+        std::fs::create_dir(&output).unwrap();
+        let result = extract_zip_binary(&archive, &output, "tool");
+        if let Err(error) = result {
+            assert_eq!(std::fs::read_dir(&output).unwrap().count(), 0);
+            return Err(error.to_string());
+        }
+        return Ok(std::fs::read(output.join(executable_name("tool"))).unwrap());
+    }
+
+    #[test]
+    fn a_zip_with_a_link_is_refused_whatever_system_made_it() {
+        for made_on in [UNIX, MS_DOS, NTFS] {
+            let error = extract_from_zip("tool", true, made_on).unwrap_err();
+            assert_eq!(error, "zip archive contains a symlink", "system {made_on}");
+        }
+    }
+
+    #[test]
+    fn a_program_in_a_zip_is_extracted_whatever_system_made_it() {
+        for made_on in [UNIX, MS_DOS, NTFS] {
+            for name in ["tool", "tool-1.0.0/bin/tool"] {
+                let program = extract_from_zip(name, false, made_on).unwrap();
+                assert_eq!(program, b"program", "{name} from system {made_on}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_zip_entry_outside_the_archive_root_is_refused() {
+        for name in ["../tool", "bin/../../tool", "/tool"] {
+            assert!(extract_from_zip(name, false, UNIX).is_err(), "{name}");
+        }
     }
 
     /// Runs as a copy of this test program, which replaces itself with a program that does not
