@@ -69,7 +69,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Compare independent TypeSpec and JSON Schema authorities
-        uses: ORESoftware/typespec-json-schema-validator@c8c29aa7f5000402019aa9caf993e42dcb9d29a9
+        uses: ORESoftware/typespec-json-schema-validator@4cf581a45a9995e6a6adfd67be89759030a7c7c0
         with:
           typespec: contracts/cli-runtime/v1/main.tsp
           schema: contracts/cli-runtime/v1/authored.schema.json
